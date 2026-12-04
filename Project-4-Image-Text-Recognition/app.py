@@ -19,12 +19,20 @@ Usage:
 
 import argparse
 import os
+import shutil
+from pathlib import Path
 
 import cv2
 import numpy as np
 import pytesseract
-pytesseract.pytesseract.tesseract_cmd = r'C:\Program Files\Tesseract-OCR\tesseract.exe'
 from PIL import Image as PILImage
+
+# Use the system installation. Some Windows installers leave Tesseract off PATH.
+windows_binary = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Tesseract-OCR" / "tesseract.exe"
+if os.getenv("TESSERACT_CMD"):
+    pytesseract.pytesseract.tesseract_cmd = os.environ["TESSERACT_CMD"]
+elif os.name == "nt" and not shutil.which("tesseract") and windows_binary.is_file():
+    pytesseract.pytesseract.tesseract_cmd = str(windows_binary)
 
 DEFAULT_CONFIDENCE_THRESHOLD = 40    # was 80 — much more realistic for scanned docs
 DEFAULT_LANG = "eng"                 # override with --lang por+eng for Portuguese docs
@@ -107,6 +115,7 @@ def best_ocr_result(gray, lang, threshold):
     ]
     best_data, best_thresh_img, best_count, best_label = None, None, -1, "none"
 
+    last_error = None
     for prep_name, prep_fn, psm in combos:
         try:
             thresh_img = prep_fn(gray)
@@ -118,8 +127,13 @@ def best_ocr_result(gray, lang, threshold):
                 best_data = data
                 best_thresh_img = thresh_img
                 best_label = label
-        except Exception:
-            continue
+        except pytesseract.TesseractNotFoundError:
+            raise
+        except pytesseract.TesseractError as exc:
+            last_error = exc
+
+    if best_data is None and last_error is not None:
+        raise last_error
 
     return best_data, best_thresh_img, best_count, best_label
 
@@ -167,7 +181,7 @@ def filter_and_annotate(original_image, ocr_data, threshold, scale):
 # ──────────────────────────────────────────────────────────────────────
 def main():
     parser = argparse.ArgumentParser(description="Project 4 - Improved OCR Pipeline v2")
-    parser.add_argument("--image",     default="input_images/sample1.jpg",
+    parser.add_argument("--image",     default="input_images/sample1.png",
                         help="Path to input image")
     parser.add_argument("--lang",      default=DEFAULT_LANG,
                         help="Tesseract language code(s), e.g. 'eng', 'por+eng'")
@@ -177,22 +191,25 @@ def main():
                         help="Upscale factor before OCR (default: 2.0)")
     args = parser.parse_args()
 
-    if not os.path.exists(args.image):
-        print(f"ERROR: image not found: {args.image}")
-        print("Add a photo to input_images/ and try again.")
-        return
+    if args.scale <= 0 or not 0 <= args.threshold <= 100:
+        parser.error("Use a positive --scale and a --threshold from 0 to 100.")
 
-    os.makedirs("output", exist_ok=True)
-
-    # Load → upscale → greyscale
     original = cv2.imread(args.image)
+    if original is None:
+        parser.error(f"Cannot read image: {args.image}")
+    os.makedirs("output", exist_ok=True)
     upscaled = upscale(original, scale=args.scale)
     gray     = cv2.cvtColor(upscaled, cv2.COLOR_BGR2GRAY)
 
     # Try all combos, pick the best
-    ocr_data, best_thresh_img, accepted_count, best_label = best_ocr_result(
-        gray, args.lang, args.threshold
-    )
+    try:
+        ocr_data, best_thresh_img, accepted_count, best_label = best_ocr_result(
+            gray, args.lang, args.threshold
+        )
+    except pytesseract.TesseractNotFoundError:
+        parser.error("Install Tesseract and add it to PATH, or set TESSERACT_CMD to its executable.")
+    except pytesseract.TesseractError as exc:
+        parser.error(f"Tesseract failed for language {args.lang}: {exc}")
 
     # Annotate on original-size image
     annotated, accepted_words = filter_and_annotate(
